@@ -29,6 +29,8 @@ public sealed class LedgerException(message: String, cause: Throwable? = null) :
 
     public class TransportClosed(cause: Throwable? = null) : LedgerException("Connection to the device is closed", cause)
 
+    public class MultipleDevices : LedgerException("Multiple Ledger devices are connected")
+
     public class Unknown(public val statusWord: Int) :
         LedgerException("Unexpected status word 0x${statusWord.toString(16).padStart(4, '0')}")
 

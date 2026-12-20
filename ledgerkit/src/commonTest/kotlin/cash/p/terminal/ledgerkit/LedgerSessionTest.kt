@@ -3,6 +3,8 @@ package cash.p.terminal.ledgerkit
 import cash.p.terminal.ledgerkit.apdu.Apdu
 import cash.p.terminal.ledgerkit.apdu.LedgerException
 import cash.p.terminal.ledgerkit.apdu.send
+import cash.p.terminal.ledgerkit.transport.LedgerTransport
+import cash.p.terminal.ledgerkit.transport.LedgerTransportProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -610,5 +612,142 @@ class LedgerSessionTest {
         job.join()
 
         assertNull(session.openingApp.value)
+    }
+
+    @Test
+    fun reconnect_multipleDevices_abortsImmediatelyAndChangesConnectionId() = runTest {
+        val ledger = FakeLedger(currentApp = "Bitcoin")
+        var openAttempts = 0
+        val provider = LedgerTransportProvider {
+            openAttempts++
+            if (openAttempts > 1) throw LedgerException.MultipleDevices()
+            ledger.provider.open()
+        }
+        val session = LedgerSession(provider, testScheduler.timeSource)
+        session.withApp("Bitcoin", "2.0.0") { it.send(appCommand) }
+        val connected = session.connectionId
+
+        assertFailsWith<LedgerException.MultipleDevices> {
+            session.withApp("Ethereum", "1.0.0") { it.send(appCommand) }
+        }
+
+        assertEquals(2, openAttempts)
+        assertNotEquals(connected, session.connectionId)
+    }
+
+    @Test
+    fun close_duringReconnect_abortsReconnectAndDropsNewTransport() = runTest {
+        val ledger = FakeLedger(currentApp = "Bitcoin")
+        lateinit var session: LedgerSession
+        var openAttempts = 0
+        val provider = LedgerTransportProvider {
+            openAttempts++
+            val opened = ledger.provider.open()
+            if (openAttempts == 2) session.close()
+            opened
+        }
+        session = LedgerSession(provider, testScheduler.timeSource)
+        session.withApp("Bitcoin", "2.0.0") { it.send(appCommand) }
+
+        assertFailsWith<LedgerException.TransportClosed> {
+            session.withApp("Ethereum", "1.0.0") { it.send(appCommand) }
+        }
+
+        assertEquals(2, openAttempts)
+        assertEquals(1, ledger.transports[1].closeCalls)
+        assertEquals(listOf("GET", "APP", "GET", "QUIT"), ledger.commands)
+    }
+
+    @Test
+    fun close_duringHeldQuery_abortsWithoutReopening() = runTest {
+        val ledger = FakeLedger(currentApp = "Bitcoin")
+        lateinit var session: LedgerSession
+        var openAttempts = 0
+        var failNextQuery = false
+        val provider = LedgerTransportProvider {
+            openAttempts++
+            val inner = ledger.provider.open()
+            object : LedgerTransport {
+                override suspend fun exchange(apdu: ByteArray): ByteArray {
+                    if (failNextQuery) {
+                        failNextQuery = false
+                        session.close()
+                        throw LedgerException.TransportClosed()
+                    }
+                    return inner.exchange(apdu)
+                }
+
+                override fun close() = inner.close()
+            }
+        }
+        session = LedgerSession(provider, testScheduler.timeSource)
+        session.withApp("Bitcoin", "2.0.0") { it.send(appCommand) }
+        failNextQuery = true
+
+        assertFailsWith<LedgerException.TransportClosed> {
+            session.withApp("Bitcoin", "2.0.0") { it.send(appCommand) }
+        }
+
+        assertEquals(1, openAttempts)
+    }
+
+    @Test
+    fun transportGeneration_incrementsOnOwnAppSwitchReconnect() = runTest {
+        val ledger = FakeLedger(currentApp = "Bitcoin")
+        val session = LedgerSession(ledger.provider, testScheduler.timeSource)
+        val initial = session.transportGeneration
+
+        session.withApp("Bitcoin", "2.0.0") { it.send(appCommand) }
+        val connected = session.connectionId
+        val afterFirstOpen = session.transportGeneration
+
+        session.withApp("Ethereum", "1.0.0") { it.send(appCommand) }
+
+        assertEquals(initial + 1, afterFirstOpen)
+        assertEquals(afterFirstOpen + 2, session.transportGeneration)
+        assertEquals(connected, session.connectionId)
+    }
+
+    @Test
+    fun close_whileSecondOperationWaitsForMutex_abortsQueuedOperationWithoutOpening() = runTest {
+        val ledger = FakeLedger(currentApp = "Bitcoin")
+        var openAttempts = 0
+        val provider = LedgerTransportProvider {
+            openAttempts++
+            ledger.provider.open()
+        }
+        val session = LedgerSession(provider, testScheduler.timeSource)
+        val firstHoldingMutex = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        var admitCalled = false
+
+        val firstJob = launch {
+            session.withApp("Bitcoin", "2.0.0") {
+                firstHoldingMutex.complete(Unit)
+                releaseFirst.await()
+            }
+        }
+        firstHoldingMutex.await()
+
+        val queuedResult = CompletableDeferred<Throwable?>()
+        val queuedJob = launch {
+            val error = try {
+                session.withApp("Solana", "1.0.0", admit = { admitCalled = true }) { it.send(appCommand) }
+                null
+            } catch (e: Throwable) {
+                e
+            }
+            queuedResult.complete(error)
+        }
+        advanceUntilIdle()
+
+        session.close()
+        releaseFirst.complete(Unit)
+        firstJob.join()
+        queuedJob.join()
+
+        assertTrue(queuedResult.await() is LedgerException.TransportClosed)
+        assertFalse(admitCalled)
+        assertEquals(1, openAttempts)
     }
 }
