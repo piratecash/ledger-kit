@@ -35,10 +35,15 @@ public class LedgerSession internal constructor(
 
     private val mutex = Mutex()
     private val connections = AtomicLong(0)
+    private val transportOpens = AtomicLong(0)
+    private val closeGeneration = AtomicLong(0)
     private val mutableOpeningApp = MutableStateFlow<String?>(null)
 
     /** Changes whenever the device behind the session may have changed; unchanged across the session's own app switches. */
     public val connectionId: Long get() = connections.load()
+
+    /** Increments on every transport open, including app-switch reconnects. */
+    public val transportGeneration: Long get() = transportOpens.load()
 
     /** The app the device is asking to open ("Open X?"), null while no such request is in flight. */
     public val openingApp: StateFlow<String?> = mutableOpeningApp.asStateFlow()
@@ -85,21 +90,25 @@ public class LedgerSession internal constructor(
         allowSwitch: Boolean,
         admit: () -> Unit,
         block: suspend (LedgerTransport) -> T,
-    ): T = mutex.withLock {
-        admit()
-        noticingLock {
-            val transport = TrackedTransport(guarded { ensureApp(appName, minVersion, allowSwitch) })
-            try {
-                block(transport)
-            } catch (error: Throwable) {
-                // Only an answer cut short desyncs the channel; a failure between whole answers keeps it.
-                if (!transport.inSync) {
-                    if (error !is CancellationException) {
-                        logger.w(error) { "Exchange cut short in withApp($appName); dropping the connection" }
+    ): T {
+        val closeGen = closeGeneration.load()
+        return mutex.withLock {
+            if (closeGeneration.load() != closeGen) throw LedgerException.TransportClosed()
+            admit()
+            noticingLock {
+                val transport = TrackedTransport(guarded { ensureApp(appName, minVersion, allowSwitch, closeGen) })
+                try {
+                    block(transport)
+                } catch (error: Throwable) {
+                    // Only an answer cut short desyncs the channel; a failure between whole answers keeps it.
+                    if (!transport.inSync) {
+                        if (error !is CancellationException) {
+                            logger.w(error) { "Exchange cut short in withApp($appName); dropping the connection" }
+                        }
+                        dropTransport()
                     }
-                    dropTransport()
+                    throw error
                 }
-                throw error
             }
         }
     }
@@ -122,6 +131,8 @@ public class LedgerSession internal constructor(
     }
 
     public fun close() {
+        closeGeneration.addAndFetch(1)
+        connections.addAndFetch(1)
         dropTransport()
     }
 
@@ -146,16 +157,21 @@ public class LedgerSession internal constructor(
     }
 
     // Returns the handle the app was checked on: a replacement opened later was never queried.
-    private suspend fun ensureApp(appName: String, minVersion: String, allowSwitch: Boolean): LedgerTransport {
-        var app = currentApp()
+    private suspend fun ensureApp(
+        appName: String,
+        minVersion: String,
+        allowSwitch: Boolean,
+        closeGen: Long,
+    ): LedgerTransport {
+        var app = currentApp(closeGen)
         if (app.info.name != appName) {
             if (!allowSwitch) {
                 logger.d { "$appName not open (${app.info.name}); not switching" }
                 throw LedgerException.WrongAppOpen()
             }
             logger.i { "Switching app ${app.info.name} -> $appName" }
-            if (!app.info.isDashboard) app = switchApp(app.transport, DashboardCommands.quitApp)
-            app = switchApp(app.transport, DashboardCommands.openApp(appName), openingApp = appName)
+            if (!app.info.isDashboard) app = switchApp(app.transport, DashboardCommands.quitApp, closeGen)
+            app = switchApp(app.transport, DashboardCommands.openApp(appName), closeGen, openingApp = appName)
             if (app.info.name != appName) {
                 logger.w { "Expected $appName after switching, found ${app.info.name}" }
                 throw LedgerException.WrongAppOpen()
@@ -169,7 +185,7 @@ public class LedgerSession internal constructor(
     }
 
     // A held handle outlives an unplug noticed by no one; the idempotent first query tells, and a fresh one replaces it.
-    private suspend fun currentApp(): CheckedApp {
+    private suspend fun currentApp(closeGen: Long): CheckedApp {
         transport.load()?.let { held ->
             try {
                 queryHeld(held)?.let { return CheckedApp(held, it) }
@@ -181,7 +197,15 @@ public class LedgerSession internal constructor(
                 dropTransport()
             }
         }
-        val opened = transportProvider.open().also(transport::store)
+        if (closeGeneration.load() != closeGen) throw LedgerException.TransportClosed()
+        val opened = transportProvider.open().also {
+            transportOpens.addAndFetch(1)
+            transport.store(it)
+        }
+        if (closeGeneration.load() != closeGen) {
+            dropTransport()
+            throw LedgerException.TransportClosed()
+        }
         if (!isOwnReconnect()) connections.addAndFetch(1)
         return CheckedApp(opened, opened.getAppAndVersion()).also {
             logger.i { "Opened a connection; app ${it.info.name} ${it.info.version}" }
@@ -199,7 +223,12 @@ public class LedgerSession internal constructor(
     }
 
     // The device re-enumerates on USB after an app switch, so the old handle is dead.
-    private suspend fun switchApp(current: LedgerTransport, command: Apdu, openingApp: String? = null): CheckedApp {
+    private suspend fun switchApp(
+        current: LedgerTransport,
+        command: Apdu,
+        closeGen: Long,
+        openingApp: String? = null,
+    ): CheckedApp {
         mutableOpeningApp.value = openingApp
         try {
             current.send(command)
@@ -211,7 +240,7 @@ public class LedgerSession internal constructor(
         dropTransport()
         ownSwitchAnswer = answered
         try {
-            return reconnect()
+            return reconnect(closeGen)
         } finally {
             ownSwitchAnswer = null
         }
@@ -221,16 +250,26 @@ public class LedgerSession internal constructor(
     private fun isOwnReconnect(): Boolean =
         ownSwitchAnswer?.let { it.elapsedNow() <= OWN_RECONNECT_WINDOW } == true
 
-    private suspend fun reconnect(): CheckedApp {
+    private suspend fun reconnect(closeGen: Long): CheckedApp {
         var lastError: Throwable? = null
         repeat(RECONNECT_ATTEMPTS) {
+            abortIfClosed(closeGen)
             delay(RECONNECT_DELAY)
+            abortIfClosed(closeGen)
             try {
-                withTimeoutOrNull(RECONNECT_ATTEMPT_TIMEOUT) { currentApp() }?.let { return it }
+                withTimeoutOrNull(RECONNECT_ATTEMPT_TIMEOUT) { currentApp(closeGen) }?.let {
+                    abortIfClosed(closeGen)
+                    return it
+                }
             } catch (error: CancellationException) {
+                throw error
+            } catch (error: LedgerException.MultipleDevices) {
+                connections.addAndFetch(1)
+                dropTransport()
                 throw error
             } catch (error: Exception) {
                 if (error.isDeviceAnswer()) throw error
+                abortIfClosed(closeGen)
                 logger.d(error) { "Reconnect attempt failed" }
                 lastError = error
             }
@@ -238,6 +277,13 @@ public class LedgerSession internal constructor(
         }
         logger.w(lastError) { "Giving up reconnecting after $RECONNECT_ATTEMPTS attempts" }
         throw LedgerException.TransportClosed(lastError)
+    }
+
+    private fun abortIfClosed(closeGen: Long) {
+        if (closeGeneration.load() != closeGen) {
+            dropTransport()
+            throw LedgerException.TransportClosed()
+        }
     }
 
     private fun dropTransport() {
@@ -274,4 +320,6 @@ public class LedgerSession internal constructor(
 
 /** A complete status-word answer leaves the channel in sync; anything else may not. */
 private fun Throwable.isDeviceAnswer(): Boolean =
-    this is LedgerException && this !is LedgerException.TransportClosed
+    this is LedgerException &&
+        this !is LedgerException.TransportClosed &&
+        this !is LedgerException.MultipleDevices
